@@ -34,6 +34,76 @@ pub struct ToolError {
     pub code: Option<String>,
 }
 
+const LOOP_THRESHOLD: u8 = 4;
+
+#[derive(Debug, Default)]
+pub struct LoopDetector {
+    active_run: Option<ActiveRun>,
+}
+
+#[derive(Debug)]
+struct ActiveRun {
+    trace_id: String,
+    tool_name: String,
+    input: Value,
+    first_sequence: u64,
+    consecutive_events: u8,
+}
+
+impl ActiveRun {
+    fn new(event: &ToolExecutionEvent) -> Self {
+        Self {
+            trace_id: event.trace_id.clone(),
+            tool_name: event.tool_name.clone(),
+            input: event.input.clone(),
+            first_sequence: event.sequence,
+            consecutive_events: 1,
+        }
+    }
+
+    fn matches(&self, event: &ToolExecutionEvent) -> bool {
+        self.trace_id == event.trace_id
+            && self.tool_name == event.tool_name
+            && self.input == event.input
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoopReport {
+    pub trace_id: String,
+    pub tool_name: String,
+    pub input: Value,
+    pub first_sequence: u64,
+    pub fourth_sequence: u64,
+}
+
+impl LoopDetector {
+    pub fn observe(&mut self, event: &ToolExecutionEvent) -> Option<LoopReport> {
+        if let Some(run) = self.active_run.as_mut()
+            && run.matches(event)
+        {
+            if run.consecutive_events == LOOP_THRESHOLD {
+                return None;
+            }
+
+            run.consecutive_events += 1;
+            if run.consecutive_events == LOOP_THRESHOLD {
+                return Some(LoopReport {
+                    trace_id: run.trace_id.clone(),
+                    tool_name: run.tool_name.clone(),
+                    input: run.input.clone(),
+                    first_sequence: run.first_sequence,
+                    fourth_sequence: event.sequence,
+                });
+            }
+            return None;
+        }
+
+        self.active_run = Some(ActiveRun::new(event));
+        None
+    }
+}
+
 #[derive(Debug)]
 pub enum JsonlError {
     Io {
@@ -137,7 +207,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{JsonlError, ToolError, ToolExecutionEvent, ToolOutcome, read_jsonl, write_jsonl};
+    use super::{
+        JsonlError, LoopDetector, LoopReport, ToolError, ToolExecutionEvent, ToolOutcome,
+        read_jsonl, write_jsonl,
+    };
     use serde_json::{Value, json};
     use std::{
         fs,
@@ -178,6 +251,14 @@ mod tests {
             duration_ms: Some(3),
             outcome,
         }
+    }
+
+    fn event_at(sequence: u64) -> ToolExecutionEvent {
+        let mut event = event(ToolOutcome::Succeeded {
+            output: Value::Null,
+        });
+        event.sequence = sequence;
+        event
     }
 
     #[test]
@@ -342,5 +423,197 @@ mod tests {
             }
         ));
         assert!(error.to_string().contains("failed to open trace file"));
+    }
+
+    #[test]
+    fn three_matching_events_do_not_trigger_detection() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=3 {
+            assert!(detector.observe(&event_at(sequence)).is_none());
+        }
+    }
+
+    #[test]
+    fn fourth_matching_event_returns_a_loop_report() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=3 {
+            assert!(detector.observe(&event_at(sequence)).is_none());
+        }
+
+        let fourth = event_at(4);
+        assert_eq!(
+            detector.observe(&fourth),
+            Some(LoopReport {
+                trace_id: fourth.trace_id.clone(),
+                tool_name: fourth.tool_name.clone(),
+                input: fourth.input.clone(),
+                first_sequence: 1,
+                fourth_sequence: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn matching_events_after_fourth_do_not_trigger_another_report() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=4 {
+            detector.observe(&event_at(sequence));
+        }
+        for sequence in 5..=8 {
+            assert!(detector.observe(&event_at(sequence)).is_none());
+        }
+    }
+
+    #[test]
+    fn changed_tool_name_resets_the_run() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=3 {
+            assert!(detector.observe(&event_at(sequence)).is_none());
+        }
+
+        let mut changed = event_at(4);
+        changed.tool_name = "write_file".to_owned();
+        assert!(detector.observe(&changed).is_none());
+        for sequence in 5..=6 {
+            let mut matching = event_at(sequence);
+            matching.tool_name = changed.tool_name.clone();
+            assert!(detector.observe(&matching).is_none());
+        }
+        let mut fourth = event_at(7);
+        fourth.tool_name = changed.tool_name;
+        assert!(detector.observe(&fourth).is_some());
+    }
+
+    #[test]
+    fn changed_input_resets_the_run() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=3 {
+            assert!(detector.observe(&event_at(sequence)).is_none());
+        }
+
+        let mut changed = event_at(4);
+        changed.input = json!({"path": "other.rs"});
+        assert!(detector.observe(&changed).is_none());
+        for sequence in 5..=6 {
+            let mut matching = event_at(sequence);
+            matching.input = changed.input.clone();
+            assert!(detector.observe(&matching).is_none());
+        }
+        let mut fourth = event_at(7);
+        fourth.input = changed.input;
+        assert!(detector.observe(&fourth).is_some());
+    }
+
+    #[test]
+    fn changed_trace_id_resets_the_run() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=3 {
+            assert!(detector.observe(&event_at(sequence)).is_none());
+        }
+
+        let mut changed = event_at(4);
+        changed.trace_id = "trace-other".to_owned();
+        assert!(detector.observe(&changed).is_none());
+        for sequence in 5..=6 {
+            let mut matching = event_at(sequence);
+            matching.trace_id = changed.trace_id.clone();
+            assert!(detector.observe(&matching).is_none());
+        }
+        let mut fourth = event_at(7);
+        fourth.trace_id = changed.trace_id;
+        assert!(detector.observe(&fourth).is_some());
+    }
+
+    #[test]
+    fn failed_events_count_toward_detection() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=3 {
+            let mut failed = event_at(sequence);
+            failed.outcome = ToolOutcome::Failed {
+                error: ToolError {
+                    message: "tool failed".to_owned(),
+                    code: None,
+                },
+            };
+            assert!(detector.observe(&failed).is_none());
+        }
+
+        let mut fourth = event_at(4);
+        fourth.outcome = ToolOutcome::Failed {
+            error: ToolError {
+                message: "tool failed".to_owned(),
+                code: None,
+            },
+        };
+        assert!(detector.observe(&fourth).is_some());
+    }
+
+    #[test]
+    fn object_key_order_does_not_affect_input_equality() {
+        let mut detector = LoopDetector::default();
+        let first_input = json!({"outer": {"a": 1, "b": 2}, "other": true});
+
+        for sequence in 1..=3 {
+            let mut matching = event_at(sequence);
+            matching.input = first_input.clone();
+            assert!(detector.observe(&matching).is_none());
+        }
+
+        let mut reordered = event_at(4);
+        reordered.input = json!({"other": true, "outer": {"b": 2, "a": 1}});
+        assert!(detector.observe(&reordered).is_some());
+    }
+
+    #[test]
+    fn array_order_affects_input_equality() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=3 {
+            let mut matching = event_at(sequence);
+            matching.input = json!({"items": ["first", "second"]});
+            assert!(detector.observe(&matching).is_none());
+        }
+
+        let mut changed = event_at(4);
+        changed.input = json!({"items": ["second", "first"]});
+        assert!(detector.observe(&changed).is_none());
+        for sequence in 5..=6 {
+            let mut matching = event_at(sequence);
+            matching.input = changed.input.clone();
+            assert!(detector.observe(&matching).is_none());
+        }
+        let mut fourth = event_at(7);
+        fourth.input = changed.input;
+        assert!(detector.observe(&fourth).is_some());
+    }
+
+    #[test]
+    fn integer_and_float_inputs_are_distinct() {
+        let mut detector = LoopDetector::default();
+
+        for sequence in 1..=3 {
+            let mut matching = event_at(sequence);
+            matching.input = json!(1);
+            assert!(detector.observe(&matching).is_none());
+        }
+
+        let mut changed = event_at(4);
+        changed.input = json!(1.0);
+        assert!(detector.observe(&changed).is_none());
+        for sequence in 5..=6 {
+            let mut matching = event_at(sequence);
+            matching.input = json!(1.0);
+            assert!(detector.observe(&matching).is_none());
+        }
+        let mut fourth = event_at(7);
+        fourth.input = json!(1.0);
+        assert!(detector.observe(&fourth).is_some());
     }
 }
