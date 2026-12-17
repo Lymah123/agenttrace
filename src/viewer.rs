@@ -20,6 +20,10 @@ struct LoopHighlight {
     end_index: usize,
     trace_id: String,
     tool_name: String,
+    repeated_calls: usize,
+    first_sequence: u64,
+    last_sequence: u64,
+    message: String,
 }
 
 fn loop_highlights(events: &[ToolExecutionEvent], reports: &[LoopReport]) -> Vec<LoopHighlight> {
@@ -40,12 +44,22 @@ fn loop_highlights(events: &[ToolExecutionEvent], reports: &[LoopReport]) -> Vec
                         || event.input != report.input
                 })
                 .map_or(events.len() - 1, |offset| start_index + offset - 1);
+            let first_sequence = events[start_index].sequence;
+            let last_sequence = events[end_index].sequence;
+            let repeated_calls = end_index - start_index + 1;
 
             Some(LoopHighlight {
                 start_index,
                 end_index,
                 trace_id: report.trace_id.clone(),
                 tool_name: report.tool_name.clone(),
+                repeated_calls,
+                first_sequence,
+                last_sequence,
+                message: format!(
+                    "Loop detected: {} called {}× with identical input (events #{}–#{}).",
+                    report.tool_name, repeated_calls, first_sequence, last_sequence
+                ),
             })
         })
         .collect()
@@ -153,7 +167,7 @@ data.loops.forEach(loop => {{
 if (data.loops.length) {{
   const banner = document.getElementById("loop-banner");
   banner.hidden = false;
-  banner.textContent = `${{data.loops.length}} repeated tool-call loop${{data.loops.length === 1 ? "" : "s"}} detected. Highlighted timeline entries belong to a loop.`;
+  data.loops.forEach(loop => banner.append(make("p", "", loop.message)));
 }}
 const maximum = data.maxDurationMs || 1;
 data.events.forEach((event, index) => {{
@@ -268,9 +282,9 @@ mod tests {
 
     #[test]
     fn detected_loop_has_a_highlight_group() {
-        let events = (1..=5)
+        let events = (3..=7)
             .map(|sequence| {
-                event(
+                let mut event = event(
                     sequence,
                     ToolOutcome::Failed {
                         error: ToolError {
@@ -278,7 +292,9 @@ mod tests {
                             code: None,
                         },
                     },
-                )
+                );
+                event.tool_name = "parse_response".to_owned();
+                event
             })
             .collect::<Vec<_>>();
         let reports = reports(&events);
@@ -290,8 +306,74 @@ mod tests {
         assert_eq!(data["loops"].as_array().unwrap().len(), 1);
         assert_eq!(data["loops"][0]["startIndex"], 0);
         assert_eq!(data["loops"][0]["endIndex"], 4);
+        assert_eq!(data["loops"][0]["toolName"], "parse_response");
+        assert_eq!(data["loops"][0]["repeatedCalls"], 5);
+        assert_eq!(data["loops"][0]["firstSequence"], 3);
+        assert_eq!(data["loops"][0]["lastSequence"], 7);
+        assert_eq!(
+            data["loops"][0]["message"],
+            "Loop detected: parse_response called 5× with identical input (events #3–#7)."
+        );
         assert!(html.contains(".event.in-loop"));
         assert!(html.contains("loopEvents.has(index)"));
+    }
+
+    #[test]
+    fn banner_messages_describe_multiple_detected_loops() {
+        let mut events = Vec::new();
+        for sequence in 1..=4 {
+            let mut matching = event(
+                sequence,
+                ToolOutcome::Succeeded {
+                    output: Value::Null,
+                },
+            );
+            matching.tool_name = "first_tool".to_owned();
+            matching.input = json!({"value": "first"});
+            events.push(matching);
+        }
+
+        let mut separator = event(
+            5,
+            ToolOutcome::Succeeded {
+                output: Value::Null,
+            },
+        );
+        separator.tool_name = "separator".to_owned();
+        events.push(separator);
+
+        for sequence in 6..=9 {
+            let mut matching = event(
+                sequence,
+                ToolOutcome::Failed {
+                    error: ToolError {
+                        message: "failed".to_owned(),
+                        code: None,
+                    },
+                },
+            );
+            matching.tool_name = "second_tool".to_owned();
+            matching.input = json!({"value": "second"});
+            events.push(matching);
+        }
+
+        let reports = reports(&events);
+        let html = render_html(&events, &reports).unwrap();
+        let loops = viewer_data(&html)["loops"].clone();
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(loops.as_array().unwrap().len(), 2);
+        assert_eq!(
+            loops[0]["message"],
+            "Loop detected: first_tool called 4× with identical input (events #1–#4)."
+        );
+        assert_eq!(
+            loops[1]["message"],
+            "Loop detected: second_tool called 4× with identical input (events #6–#9)."
+        );
+        assert!(html.contains(
+            "data.loops.forEach(loop => banner.append(make(\"p\", \"\", loop.message)))"
+        ));
     }
 
     #[test]
