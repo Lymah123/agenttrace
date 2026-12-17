@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    env,
     error::Error,
     fmt,
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };
+
+mod viewer;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolExecutionEvent {
@@ -202,7 +205,62 @@ pub fn read_jsonl(path: impl AsRef<Path>) -> Result<Vec<ToolExecutionEvent>, Jso
 }
 
 fn main() {
-    println!("Hello, world!");
+    if let Err(error) = run() {
+        eprintln!("agenttrace: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let usage = "usage: agenttrace view <trace.jsonl> -o <report.html>";
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() != Some("view") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, usage).into());
+    }
+
+    let trace_path = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, usage))?;
+    if args.next().as_deref() != Some("-o") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, usage).into());
+    }
+    let output_path = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, usage))?;
+    if args.next().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, usage).into());
+    }
+
+    let events = read_jsonl(&trace_path)?;
+    let mut detector = LoopDetector::default();
+    let reports = events
+        .iter()
+        .filter_map(|event| detector.observe(event))
+        .collect::<Vec<_>>();
+    let html = viewer::render_html(&events, &reports)?;
+
+    let output_path = Path::new(&output_path);
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to create output directory {}: {error}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
+    fs::write(output_path, html).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("failed to write report {}: {error}", output_path.display()),
+        )
+    })?;
+    println!("Generated trace report at {}", output_path.display());
+    Ok(())
 }
 
 #[cfg(test)]
